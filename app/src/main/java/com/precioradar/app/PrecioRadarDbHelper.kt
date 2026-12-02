@@ -28,7 +28,7 @@ class PrecioRadarDbHelper(private val context: Context) :
 
     companion object {
         const val DB_NAME = "precio_radar.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
         const val TABLE_OFERTAS = "ofertas"
     }
 
@@ -54,6 +54,15 @@ class PrecioRadarDbHelper(private val context: Context) :
         onCreate(db)
     }
 
+    fun esPrecioSimbolico(precio: Double, moneda: String): Boolean {
+        val mon = moneda.trim().uppercase()
+        return when (mon) {
+            "USD", "MLC", "EUR" -> precio <= 1.0
+            "CUP", "MN" -> precio < 50.0
+            else -> precio <= 1.0
+        }
+    }
+
     fun insertarOfertaConAlerta(
         provincia: String,
         municipio: String,
@@ -61,12 +70,20 @@ class PrecioRadarDbHelper(private val context: Context) :
         precio: Double,
         moneda: String,
         url: String,
-        fechaIso: String
+        fechaIso: String,
+        ignorarSimbolico: Boolean = true
     ): String {
         val provClean = provincia.trim()
         val munClean = municipio.trim()
-        val prodClean = producto.trim().lowercase()
+        val prodClean = producto.trim().replace(Regex("\\s+"), " ").lowercase()
         val monClean = moneda.trim().uppercase()
+
+        if (prodClean.length < 2 || precio <= 0.0) {
+            return "DATO INVÁLIDO"
+        }
+        if (ignorarSimbolico && esPrecioSimbolico(precio, monClean)) {
+            return "IGNORADO (PRECIO SIMBÓLICO)"
+        }
 
         val db = writableDatabase
         var alerta = "NUEVO"
@@ -84,6 +101,9 @@ class PrecioRadarDbHelper(private val context: Context) :
         ).use { cursor ->
             if (cursor.moveToFirst()) {
                 val anterior = cursor.getDouble(0)
+                if (anterior == precio) {
+                    return "DUPLICADO (MISMO PRECIO)"
+                }
                 alerta = when {
                     precio < anterior -> "BAJÓ (${"%.2f".format(anterior)} -> ${"%.2f".format(precio)})"
                     precio > anterior -> "SUBIÓ (${"%.2f".format(anterior)} -> ${"%.2f".format(precio)})"
@@ -108,14 +128,23 @@ class PrecioRadarDbHelper(private val context: Context) :
     fun buscarOfertas(
         provincia: String,
         municipio: String,
-        filtroProducto: String
+        filtroProducto: String,
+        buscarEnTodaProvincia: Boolean = false
     ): List<OfertaItem> {
         val db = readableDatabase
         val prodQuery = filtroProducto.trim().lowercase()
         val prevPorProducto = mutableMapOf<String, Double>()
         val historial = mutableListOf<OfertaItem>()
 
-        db.rawQuery(
+        val sql = if (buscarEnTodaProvincia) {
+            """
+            SELECT id, provincia, municipio, producto, precio, moneda, url, fecha
+            FROM $TABLE_OFERTAS
+            WHERE lower(provincia) = lower(?)
+              AND (? = '' OR lower(producto) LIKE '%' || lower(?) || '%')
+            ORDER BY id ASC
+            """.trimIndent()
+        } else {
             """
             SELECT id, provincia, municipio, producto, precio, moneda, url, fecha
             FROM $TABLE_OFERTAS
@@ -123,9 +152,16 @@ class PrecioRadarDbHelper(private val context: Context) :
               AND lower(municipio) = lower(?)
               AND (? = '' OR lower(producto) LIKE '%' || lower(?) || '%')
             ORDER BY id ASC
-            """.trimIndent(),
+            """.trimIndent()
+        }
+
+        val args = if (buscarEnTodaProvincia) {
+            arrayOf(provincia.trim(), prodQuery, prodQuery)
+        } else {
             arrayOf(provincia.trim(), municipio.trim(), prodQuery, prodQuery)
-        ).use { c ->
+        }
+
+        db.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val prov = c.getString(1)
@@ -136,12 +172,14 @@ class PrecioRadarDbHelper(private val context: Context) :
                 val url = c.getString(6)
                 val fecha = c.getString(7)
 
+                if (esPrecioSimbolico(precio, mon)) continue
+
                 val key = "$prod|$mon"
                 val prev = prevPorProducto[key]
                 val alerta = when {
-                    prev == null -> "BASE/INICIAL"
-                    precio < prev -> "BAJÓ de $prev"
-                    precio > prev -> "SUBIÓ de $prev"
+                    prev == null -> "PRECIO BASE"
+                    precio < prev -> "BAJÓ (antes ${"%.2f".format(prev)})"
+                    precio > prev -> "SUBIÓ (antes ${"%.2f".format(prev)})"
                     else -> "IGUAL"
                 }
                 prevPorProducto[key] = precio

@@ -91,21 +91,26 @@ class MainActivity : AppCompatActivity() {
             val prov = spProvincia.selectedItem?.toString() ?: "La Habana"
             val mun = spMunicipio.selectedItem?.toString() ?: "San Miguel del Padrón"
             val filtroProd = etProducto.text.toString().trim()
-            val urlIngresada = etUrl.text.toString().trim().ifEmpty {
-                "https://www.revolico.com/"
+            val urlIngresada = etUrl.text.toString().trim()
+
+            if (urlIngresada.isEmpty() || !urlIngresada.startsWith("http")) {
+                tvEstado.text = "Pon un enlace completo (https://...) de una publicación o página."
+                return@setOnClickListener
             }
 
-            tvEstado.text = "Escaneando $urlIngresada..."
+            tvEstado.text = "Escaneando enlace..."
             executor.execute {
                 try {
                     val html = descargarHtml(urlIngresada)
                     val textoPlano = Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
-                    val candidatos = extraerPreciosDeTexto(textoPlano, filtroProd)
+                    val candidatos = extraerOfertasReales(textoPlano, filtroProd)
                     val fecha = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
 
                     var guardados = 0
+                    var simbolicosOmitidos = 0
                     val alertas = mutableListOf<String>()
-                    for (item in candidatos.take(25)) {
+
+                    for (item in candidatos.take(30)) {
                         val alerta = dbHelper.insertarOfertaConAlerta(
                             prov,
                             mun,
@@ -113,22 +118,29 @@ class MainActivity : AppCompatActivity() {
                             item.second,
                             item.third,
                             urlIngresada,
-                            fecha
+                            fecha,
+                            ignorarSimbolico = true
                         )
-                        guardados++
-                        if (alerta.startsWith("BAJÓ") || alerta.startsWith("SUBIÓ")) {
-                            alertas.add("${item.first}: $alerta")
+                        when {
+                            alerta.startsWith("IGNORADO") -> simbolicosOmitidos++
+                            alerta.startsWith("DUPLICADO") -> Unit
+                            else -> {
+                                guardados++
+                                if (alerta.startsWith("BAJÓ") || alerta.startsWith("SUBIÓ")) {
+                                    alertas.add("${item.first}: $alerta")
+                                }
+                            }
                         }
                     }
 
                     runOnUiThread {
-                        val resumenAlertas = if (alertas.isEmpty()) "Sin cambios vs anterior" else alertas.joinToString(" | ")
-                        tvEstado.text = "Detectados/Guardados: $guardados | $resumenAlertas"
+                        val extraAlertas = if (alertas.isEmpty()) "" else " | ${alertas.joinToString(" | ")}"
+                        tvEstado.text = "Reales guardados: $guardados | Simbólicos (1 USD/etc.) omitidos: $simbolicosOmitidos$extraAlertas"
                         mostrarListado(prov, mun, filtroProd, tvResultados)
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
-                        tvEstado.text = "No se pudo leer automáticamente la URL (${e.message}). Puedes guardar el precio directo o abrir el enlace."
+                        tvEstado.text = "No se pudo leer la página (${e.message}). Guarda el precio real directo y su enlace."
                     }
                 }
             }
@@ -139,18 +151,34 @@ class MainActivity : AppCompatActivity() {
             val mun = spMunicipio.selectedItem?.toString() ?: "San Miguel del Padrón"
             val prod = etProducto.text.toString().trim()
             val precioStr = etPrecio.text.toString().trim().replace(",", ".")
-            val moneda = etMoneda.text.toString().trim().ifEmpty { "CUP" }
-            val url = etUrl.text.toString().trim().ifEmpty { "https://www.revolico.com/" }
+            val moneda = etMoneda.text.toString().trim().uppercase().ifEmpty { "USD" }
+            val url = etUrl.text.toString().trim()
 
             val precio = precioStr.toDoubleOrNull()
             if (prod.isEmpty() || precio == null || precio <= 0.0) {
-                tvEstado.text = "Indica un producto y un precio válido."
+                tvEstado.text = "Escribe el nombre del producto y un precio numérico mayor que 0."
+                return@setOnClickListener
+            }
+
+            if (dbHelper.esPrecioSimbolico(precio, moneda)) {
+                tvEstado.text = "Precio simbólico ($precio $moneda) ignorado: no sirve para comparar precios reales."
                 return@setOnClickListener
             }
 
             val fecha = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
-            val alerta = dbHelper.insertarOfertaConAlerta(prov, mun, prod, precio, moneda, url, fecha)
-            tvEstado.text = "Guardado ($prov - $mun) | Alerta: $alerta"
+            val alerta = dbHelper.insertarOfertaConAlerta(
+                prov,
+                mun,
+                prod,
+                precio,
+                moneda,
+                url,
+                fecha,
+                ignorarSimbolico = true
+            )
+
+            etPrecio.setText("")
+            tvEstado.text = "Guardado: ${prod.lowercase()} — ${"%.2f".format(precio)} $moneda ($prov / $mun) [$alerta]"
             mostrarListado(prov, mun, prod, tvResultados)
         }
 
@@ -159,7 +187,6 @@ class MainActivity : AppCompatActivity() {
             val mun = spMunicipio.selectedItem?.toString() ?: "San Miguel del Padrón"
             val prod = etProducto.text.toString().trim()
             mostrarListado(prov, mun, prod, tvResultados)
-            tvEstado.text = "Mostrando resultados en $prov - $mun"
         }
 
         btnExportar.setOnClickListener {
@@ -183,8 +210,9 @@ class MainActivity : AppCompatActivity() {
     private fun descargarHtml(urlStr: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 8000
+            connectTimeout = 9000
+            readTimeout = 9000
+            instanceFollowRedirects = true
             setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
         }
         BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
@@ -192,35 +220,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extraerPreciosDeTexto(texto: String, filtroProducto: String): List<Triple<String, Double, String>> {
+    private fun extraerOfertasReales(texto: String, filtroProducto: String): List<Triple<String, Double, String>> {
         val resultados = mutableListOf<Triple<String, Double, String>>()
-        val lineas = texto.split("\n", ".", "•", "|").map { it.trim() }.filter { it.isNotEmpty() }
-        val regexPrecio = Regex("""(?i)(?:usd|mlc|cup|\$)\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:usd|mlc|cup|\$|pesos|mn)""")
+        val lineas = texto.split("\n", "\r", "•", "|")
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length in 5..140 }
 
-        for (linea in lineas) {
+        val regexPrecio = Regex(
+            """(?i)(?:usd|mlc|eur|cup|\$)\s*(\d{1,7}(?:[.,]\d{1,2})?)|(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:usd|mlc|eur|cup|\$|pesos|mn)"""
+        )
+
+        for (i in lineas.indices) {
+            val linea = lineas[i]
             if (filtroProducto.isNotEmpty() && !linea.contains(filtroProducto, ignoreCase = true)) {
                 continue
             }
+
             val match = regexPrecio.find(linea) ?: continue
             val rawNum = (match.groupValues[1].ifEmpty { match.groupValues[2] }).replace(",", ".")
             val precio = rawNum.toDoubleOrNull() ?: continue
-            if (precio <= 0.0) continue
 
             val upper = linea.uppercase()
             val moneda = when {
                 "MLC" in upper -> "MLC"
-                "USD" in upper -> "USD"
+                "EUR" in upper -> "EUR"
                 "CUP" in upper || "MN" in upper || "PESOS" in upper -> "CUP"
-                "$" in upper -> "USD"
-                else -> "CUP"
+                "USD" in upper || "$" in upper -> "USD"
+                else -> "USD"
             }
-            val nombreProd = if (filtroProducto.isNotEmpty()) {
-                filtroProducto.lowercase()
+
+            if (dbHelper.esPrecioSimbolico(precio, moneda)) continue
+
+            val tituloLimpio = linea.replace(match.value, "")
+                .replace(Regex("(?i)\\b(usd|mlc|eur|cup|pesos|mn)\\b"), "")
+                .replace(Regex("[^\\p{L}\\p{N}\\s-]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+            val fallbackTitulo = if (i > 0) {
+                lineas[i - 1].replace(Regex("[^\\p{L}\\p{N}\\s-]"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
             } else {
-                linea.take(40).lowercase()
+                ""
             }
-            resultados.add(Triple(nombreProd, precio, moneda))
+
+            val nombreFinal = when {
+                filtroProducto.isNotEmpty() -> filtroProducto.lowercase()
+                tituloLimpio.length >= 4 -> tituloLimpio.take(55).lowercase()
+                fallbackTitulo.length >= 4 -> fallbackTitulo.take(55).lowercase()
+                else -> continue
+            }
+
+            resultados.add(Triple(nombreFinal, precio, moneda))
         }
+
         return resultados
     }
 
@@ -230,22 +284,38 @@ class MainActivity : AppCompatActivity() {
         filtroProducto: String,
         tvResultados: TextView
     ) {
-        val lista = dbHelper.buscarOfertas(provincia, municipio, filtroProducto)
+        var lista = dbHelper.buscarOfertas(provincia, municipio, filtroProducto, buscarEnTodaProvincia = false)
+        var ambito = "$provincia - $municipio"
+
+        if (lista.isEmpty() && filtroProducto.isNotEmpty()) {
+            lista = dbHelper.buscarOfertas(provincia, municipio, filtroProducto, buscarEnTodaProvincia = true)
+            if (lista.isNotEmpty()) {
+                ambito = "$provincia (todos los municipios)"
+            }
+        }
+
         if (lista.isEmpty()) {
-            tvResultados.text = "No hay registros guardados para ese filtro."
+            tvResultados.text = "No hay precios reales guardados para \"$filtroProducto\" en $ambito."
             return
         }
 
-        val precioBase = lista.minOf { it.precio }
-        val precioMax = lista.maxOf { it.precio }
+        val monedaRef = lista.first().moneda
+        val mismaMoneda = lista.filter { it.moneda == monedaRef }
+        val precioBase = mismaMoneda.minOf { it.precio }
+        val precioMax = mismaMoneda.maxOf { it.precio }
+
         val sb = StringBuilder()
-        sb.append("Precio base (mín): ${"%.2f".format(precioBase)} | Máx: ${"%.2f".format(precioMax)} (${lista.first().moneda})\n")
-        sb.append("Total publicaciones: ${lista.size}\n\n")
+        sb.append("Ámbito: $ambito\n")
+        sb.append("Precio base real (mín): ${"%.2f".format(precioBase)} $monedaRef | Máx: ${"%.2f".format(precioMax)} $monedaRef\n")
+        sb.append("Registros válidos: ${lista.size}\n\n")
 
         for (item in lista) {
             sb.append("• ${item.producto.uppercase()} — ${"%.2f".format(item.precio)} ${item.moneda} [${item.alerta}]\n")
             sb.append("  ${item.provincia} / ${item.municipio} (${item.fecha})\n")
-            sb.append("  Enlace: ${item.url}\n\n")
+            if (item.url.isNotEmpty()) {
+                sb.append("  Enlace: ${item.url}\n")
+            }
+            sb.append("\n")
         }
         tvResultados.text = sb.toString().trim()
     }

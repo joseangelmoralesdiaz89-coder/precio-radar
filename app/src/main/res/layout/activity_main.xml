@@ -37,7 +37,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:hint="Producto (ej. pintura, arroz)" />
+            android:hint="Producto o palabra clave (ej. pintura, split, moto)" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -50,16 +50,16 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="Precio"
+                android:hint="Precio real (sin 1 USD simbólico)"
                 android:inputType="numberDecimal" />
 
             <EditText
                 android:id="@+id/etMoneda"
-                android:layout_width="110dp"
+                android:layout_width="100dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
-                android:hint="Moneda"
-                android:text="CUP" />
+                android:hint="CUP/USD"
+                android:text="USD" />
         </LinearLayout>
 
         <EditText
@@ -67,7 +67,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:hint="URL Revolico o web (https://www.revolico.com/...)"
+            android:hint="Enlace de publicación o listado (Revolico / web)"
             android:inputType="textUri" />
 
         <Button
@@ -75,7 +75,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Escanear Página / Enlace" />
+            android:text="Escanear Enlace (Sin 1 USD simbólico)" />
 
         <LinearLayout
             android:layout_width="match_parent"
